@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Facades\DeviceCache;
 use App\Facades\LibrenmsConfig;
 use App\Models\Traits\Filterable;
 use App\Observers\DeviceObserver;
@@ -11,7 +12,6 @@ use Fico7489\Laravel\Pivot\Traits\PivotEventTrait;
 use Illuminate\Database\Eloquent\Attributes\ObservedBy;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -22,13 +22,14 @@ use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Str;
 use LibreNMS\Cache\DeviceMaintenanceCache;
-use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Enum\DeviceStatus;
 use LibreNMS\Enum\MaintenanceStatus;
+use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Exceptions\InvalidIpException;
+use LibreNMS\Polling\Method\PollingMethodAccessor;
+use LibreNMS\Polling\ModuleStatus;
+use LibreNMS\Polling\Method\PollingMethodRegistry;
 use LibreNMS\Util\IP;
-use LibreNMS\Util\IPv4;
-use LibreNMS\Util\IPv6;
 use LibreNMS\Util\Rewrite;
 use LibreNMS\Util\Time;
 use LibreNMS\Util\Url;
@@ -48,13 +49,6 @@ class Device extends BaseModel
     public $timestamps = false;
     protected $primaryKey = 'device_id';
     protected $fillable = [
-        'authalgo',
-        'authlevel',
-        'authname',
-        'authpass',
-        'community',
-        'cryptoalgo',
-        'cryptopass',
         'disable_notify',
         'disabled',
         'features',
@@ -71,22 +65,14 @@ class Device extends BaseModel
         'override_sysLocation',
         'overwrite_ip',
         'poller_group',
-        'port',
-        'port_association_mode',
         'purpose',
-        'retries',
         'serial',
-        'snmp_disable',
-        'snmp_max_repeaters',
-        'snmpver',
         'status',
         'status_reason',
         'sysDescr',
         'sysName',
         'sysObjectID',
         'snmpEngineID',
-        'timeout',
-        'transport',
         'type',
         'version',
         'uptime',
@@ -110,12 +96,13 @@ class Device extends BaseModel
         'poller_group',
         'groups.id',
         'serviceTemplates.id',
+        'secrets.secret_id',
         'search',
         'state',
     ];
 
     /**
-     * @return array{inserted: 'datetime', last_discovered: 'datetime', last_polled: 'datetime', last_ping: 'datetime', status: 'boolean'}
+     * @return array<string, string>
      */
     protected function casts(): array
     {
@@ -123,13 +110,11 @@ class Device extends BaseModel
             'inserted' => 'datetime',
             'last_discovered' => 'datetime',
             'last_polled' => 'datetime',
-            'last_ping' => 'datetime',
             'status' => 'boolean',
             'mtu_status' => 'boolean',
             'ignore' => 'boolean',
             'ignore_status' => 'boolean',
             'disabled' => 'boolean',
-            'snmp_disable' => 'boolean',
             'disable_notify' => 'boolean',
             'override_sysLocation' => 'boolean',
         ];
@@ -147,72 +132,44 @@ class Device extends BaseModel
         return ($this->overwrite_ip ?: $this->hostname) ?: '';
     }
 
-    public function ipFamily(): AddressFamily
+    /**
+     * Polling method configs and status for this device.
+     */
+    public function polling(): PollingMethodAccessor
     {
-        return str_ends_with($this->transport ?? '', '6') ? AddressFamily::IPv6 : AddressFamily::IPv4;
+        return new PollingMethodAccessor($this, app(PollingMethodRegistry::class));
     }
 
+    /**
+     * Find the device with this address, preferring a device that owns it over one that has it on a port.
+     */
     public static function findByIp(?string $ip): ?Device
     {
-        if (! IP::isValid($ip)) {
+        if ($ip === null) {
             return null;
         }
 
-        $device = static::where('hostname', $ip)->orWhere('ip', inet_pton($ip))->first();
-
-        if ($device) {
-            return $device;
-        }
-
         try {
-            $ipv4 = new IPv4($ip);
-            $port = Ipv4Address::where('ipv4_address', (string) $ipv4)
-                ->with('port', 'port.device')
-                ->firstOrFail()->port;
-            if ($port) {
-                return $port->device;
-            }
-        } catch (InvalidIpException|ModelNotFoundException) {
-            //
-        }
+            $ip = IP::parse($ip);
+            $device_id = static::hasIp($ip)->orderByIpOwner($ip)->value('device_id');
+            $device = DeviceCache::get($device_id);
 
-        try {
-            $ipv6 = new IPv6($ip);
-            $port = Ipv6Address::where('ipv6_address', $ipv6->uncompressed())
-                ->with(['port', 'port.device'])
-                ->firstOrFail()->port;
-            if ($port) {
-                return $port->device;
-            }
-        } catch (InvalidIpException|ModelNotFoundException) {
-            //
+            return $device->exists ? $device : null;
+        } catch (InvalidIpException) {
+            return null;
         }
-
-        return null;
     }
 
-    public function hasSnmpInfo(): bool
+    public function pollingMethod(PollingMethodType $method): ?DevicePollingMethod
     {
-        if ($this->snmpver == 'v3') {
-            if ($this->authlevel == 'authNoPriv') {
-                return ! empty($this->authname) && ! empty($this->authpass);
+        if (! $this->relationLoaded('pollingMethods')) {
+            if (! $this->exists) {
+                return null;
             }
-
-            if ($this->authlevel == 'authPriv') {
-                return ! empty($this->authname)
-                    && ! empty($this->authpass)
-                    && ! empty($this->cryptoalgo)
-                    && ! empty($this->cryptopass);
-            }
-
-            return $this->authlevel !== 'noAuthNoPriv'; // reject if not noAuthNoPriv
+            $this->load('pollingMethods');
         }
 
-        if ($this->snmpver == 'v2c' || $this->snmpver == 'v1') {
-            return ! empty($this->community);
-        }
-
-        return false; // no known snmpver
+        return $this->pollingMethods->firstWhere('method_type', $method);
     }
 
     /**
@@ -312,7 +269,7 @@ class Device extends BaseModel
             return $name;
         }
 
-        $length = \App\Facades\LibrenmsConfig::get('shorthost_target_length', $length);
+        $length = LibrenmsConfig::get('shorthost_target_length', $length);
         if ($length < strlen($name)) {
             $take = max(substr_count($name, '.', 0, $length), 1);
 
@@ -423,12 +380,17 @@ class Device extends BaseModel
         $this->save();
     }
 
-    public function getAttrib($name, $default = null)
+    public function hasAttrib($name): bool
+    {
+        return $this->attribs->contains('attrib_type', $name);
+    }
+
+    public function getAttrib($name, $default = null): mixed
     {
         return $this->attribs->pluck('attrib_value', 'attrib_type')->get($name, $default);
     }
 
-    public function setAttrib($name, $value)
+    public function setAttrib($name, $value): bool
     {
         $attrib = $this->attribs->first(fn ($item) => $item->attrib_type === $name);
 
@@ -444,13 +406,12 @@ class Device extends BaseModel
 
     public function forgetAttrib($name)
     {
-        $attrib_index = $this->attribs->search(fn ($attrib) => $attrib->attrib_type === $name);
+        $attrib = $this->attribs->first(fn ($attrib) => $attrib->attrib_type === $name);
 
-        if ($attrib_index !== false) {
-            $deleted = (bool) $this->attribs->get($attrib_index)->delete();
-            // only forget the attrib_index after delete, otherwise delete() will fail fatally with:
-            // Symfony\\Component\\Debug\Exception\\FatalThrowableError(code: 0):  Call to a member function delete() on null
-            $this->attribs->forget((string) $attrib_index);
+        if ($attrib !== null) {
+            $deleted = (bool) $attrib->delete();
+            // only remove the attrib from the relation after delete
+            $this->setRelation('attribs', $this->attribs->reject(fn ($item) => $item->is($attrib))->values());
 
             return $deleted;
         }
@@ -461,6 +422,21 @@ class Device extends BaseModel
     public function getAttribs()
     {
         return $this->attribs->pluck('attrib_value', 'attrib_type')->toArray();
+    }
+
+    /**
+     * Selected port polling only polls ports that are up.
+     * The device setting overrides the os setting, which overrides the global setting.
+     */
+    public function selectedPortPolling(): ModuleStatus
+    {
+        $deviceSetting = $this->getAttrib('selected_ports');
+
+        return new ModuleStatus(
+            (bool) LibrenmsConfig::get('polling.selected_ports', false),
+            LibrenmsConfig::has("os.$this->os.polling.selected_ports") ? (bool) LibrenmsConfig::get("os.$this->os.polling.selected_ports") : null,
+            $deviceSetting === null ? null : $deviceSetting === 'true',
+        );
     }
 
     /**
@@ -529,7 +505,7 @@ class Device extends BaseModel
 
     public function setSysDescrAttribute(?string $sysDescr): void
     {
-        $this->attributes['sysDescr'] = $sysDescr === null ? null : trim(str_replace(chr(218), "\n", $sysDescr), "\\\" \r\n\t\0");
+        $this->attributes['sysDescr'] = $sysDescr === null ? null : trim($sysDescr, "\\\" \r\n\t\0");
     }
 
     public function setSysNameAttribute(?string $sysName): void
@@ -542,8 +518,8 @@ class Device extends BaseModel
     public function filterState(Builder $query, mixed $value, array $config): void
     {
         $this->applyMappedFilter($query, $value, $config, fn (Builder $q, $state) => match ($state) {
-            'up' => $q->where('status', 1)->where('disabled', 0)->where('disable_notify', 0),
-            'down' => $q->where('status', 0)->where('disabled', 0)->where('disable_notify', 0),
+            'up' => $q->where('status', 1)->where('disabled', 0),
+            'down' => $q->where('status', 0)->where('disabled', 0),
             default => $q,
         });
     }
@@ -622,7 +598,7 @@ class Device extends BaseModel
         ]);
     }
 
-    public function scopeWhereAttributeDisabled(Builder $query, string $attribute): Builder
+    protected function scopeWhereAttributeDisabled(Builder $query, string $attribute): Builder
     {
         return $query->leftJoin('devices_attribs', function (JoinClause $query) use ($attribute): void {
             $query->on('devices.device_id', 'devices_attribs.device_id')
@@ -641,9 +617,13 @@ class Device extends BaseModel
         ]);
     }
 
-    public function scopeCanPing(Builder $query): Builder
+    protected function scopeCanPing(Builder $query): Builder
     {
-        return $this->scopeWhereAttributeDisabled($query->where('disabled', 0), 'override_icmp_disable');
+        return $query->where('devices.disabled', 0)
+            ->whereHas('pollingMethods', function (Builder $query): void {
+                $query->where('method_type', PollingMethodType::Icmp)
+                    ->where('enabled', true);
+            });
     }
 
     public function scopeHasAccess($query, User $user)
@@ -695,7 +675,7 @@ class Device extends BaseModel
         );
     }
 
-    public function scopeWhereDeviceSpec(Builder $query, ?string $deviceSpec): Builder
+    protected function scopeWhereDeviceSpec(Builder $query, ?string $deviceSpec): Builder
     {
         if (empty($deviceSpec)) {
             return $query;
@@ -714,6 +694,30 @@ class Device extends BaseModel
         }
 
         return $query->where('hostname', $deviceSpec);
+    }
+
+    /**
+     * Order devices that own this address, or are named $name, ahead of devices that only have it on a port.
+     */
+    protected function scopeOrderByIpOwner(Builder $query, IP $ip, ?string $name = null): Builder
+    {
+        $name ??= $ip->uncompressed();
+
+        return $query->orderByRaw('CASE WHEN hostname IN (?, ?) OR sysName = ? OR ip = ? THEN 0 ELSE 1 END', [$name, $ip->uncompressed(), $name, $ip->packed()])
+            ->orderBy('device_id');
+    }
+
+    protected function scopeHasIp(Builder $query, IP $ip): Builder
+    {
+        return $query->where(function (Builder $query) use ($ip): Builder {
+            $family = $ip->getFamily();
+            $ip_string = $ip->uncompressed();
+
+            return $query->where('hostname', $ip_string)
+                ->orWhere('ip', $ip->packed())
+                ->when($family === 'ipv4', fn (Builder $q) => $q->orWhereHas('ipv4', fn (Builder $qi) => $qi->where('ipv4_address', $ip_string)))
+                ->when($family === 'ipv6', fn (Builder $q) => $q->orWhereHas('ipv6', fn (Builder $qi) => $qi->where('ipv6_address', $ip_string)));
+        });
     }
 
     // ---- Define Relationships ----
@@ -782,6 +786,14 @@ class Device extends BaseModel
     }
 
     /**
+     * @return HasMany<BgpPeerCbgp, $this>
+     */
+    public function bgpPeersCbgp(): HasMany
+    {
+        return $this->hasMany(BgpPeerCbgp::class, 'device_id');
+    }
+
+    /**
      * @return HasMany<CefSwitching, $this>
      */
     public function cefSwitching(): HasMany
@@ -811,6 +823,15 @@ class Device extends BaseModel
     public function diskIo(): HasMany
     {
         return $this->hasMany(DiskIo::class, 'device_id');
+    }
+
+    /**
+     * @return BelongsToMany<Secret, $this>
+     */
+    public function secrets(): BelongsToMany
+    {
+        return $this->belongsToMany(Secret::class, 'device_polling_methods', 'device_id', 'secret_id')
+            ->withPivot('method_type');
     }
 
     /**
@@ -918,7 +939,7 @@ class Device extends BaseModel
     }
 
     /**
-     * @return \Illuminate\Support\Collection<int, \App\Models\Link>
+     * @return \Illuminate\Support\Collection<int, Link>
      */
     public function allLinks(): \Illuminate\Support\Collection
     {
@@ -935,7 +956,7 @@ class Device extends BaseModel
 
     /**
      * @return HasMany<Ipv4Mac, $this>
-     * @return \Illuminate\Database\Eloquent\Relations\HasMany<\App\Models\MacAccounting, $this>
+     * @return HasMany<MacAccounting, $this>
      */
     public function macAccounting(): HasMany
     {
@@ -943,7 +964,7 @@ class Device extends BaseModel
     }
 
     /**
-     * @return \Illuminate\Database\Eloquent\Relations\HasMany<\App\Models\Ipv4Mac, $this>
+     * @return HasMany<Ipv4Mac, $this>
      */
     public function macs(): HasMany
     {
@@ -1069,6 +1090,14 @@ class Device extends BaseModel
     public function parents(): BelongsToMany
     {
         return $this->belongsToMany(self::class, 'device_relationships', 'child_device_id', 'parent_device_id');
+    }
+
+    /**
+     * @return HasMany<DevicePollingMethod, $this>
+     */
+    public function pollingMethods(): HasMany
+    {
+        return $this->hasMany(DevicePollingMethod::class, 'device_id');
     }
 
     /**

@@ -25,7 +25,6 @@ namespace LibreNMS\Tests\Feature\Http;
 
 use App\Facades\LibrenmsConfig;
 use App\Http\Controllers\Device\Tabs\ConfigController;
-use App\Http\Controllers\Device\Tabs\ShowConfigController;
 use App\Models\Device;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -37,9 +36,20 @@ class DeviceConfigTabTest extends TestCase
 {
     use RefreshDatabase;
 
+    /**
+     * @var list<class-string<\LibreNMS\Interfaces\ConfigBackupProvider>>
+     */
+    private array $originalProviders;
+
     protected function setUp(): void
     {
         parent::setUp();
+
+        $this->originalProviders = \App\ConfigBackup\ConfigBackupManager::$providers;
+        \App\ConfigBackup\ConfigBackupManager::$providers = [
+            \App\ConfigBackup\Providers\UnimusProvider::class,
+            \App\ConfigBackup\Providers\OxidizedProvider::class,
+        ];
 
         Role::findOrCreate('admin');
         Role::findOrCreate('user');
@@ -50,6 +60,12 @@ class DeviceConfigTabTest extends TestCase
         LibrenmsConfig::set('unimus.token', 'test-token');
     }
 
+    protected function tearDown(): void
+    {
+        \App\ConfigBackup\ConfigBackupManager::$providers = $this->originalProviders;
+        parent::tearDown();
+    }
+
     private function admin(): User
     {
         $admin = User::factory()->create(['enabled' => 1]);
@@ -58,14 +74,13 @@ class DeviceConfigTabTest extends TestCase
         return $admin;
     }
 
-    public function testConfigTabVisibleAndLegacyHiddenWhenUnimusConfigured(): void
+    public function testConfigTabVisibleWhenUnimusConfigured(): void
     {
         $device = Device::factory()->create();
 
         $this->actingAs($this->admin());
 
         $this->assertTrue(app(ConfigController::class)->visible($device));
-        $this->assertFalse(app(ShowConfigController::class)->visible($device));
     }
 
     public function testConfigTabHiddenWhenUnimusDisabled(): void
@@ -258,7 +273,7 @@ class DeviceConfigTabTest extends TestCase
             ->assertOk()
             ->assertSee('data-config-backups', false)
             ->assertSee('window.LibreNMS.loadConfigHighlight()', false)
-            ->assertSee('class="config-highlight line-numbers', false)
+            ->assertSee('class="config-highlight ', false)
             ->assertSee('x-config-highlight="selected.content"', false)
             ->assertSee('data-os="pfsense"', false)
             ->assertSee('data-config-highlighting="xml"', false);

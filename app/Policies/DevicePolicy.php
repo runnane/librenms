@@ -37,6 +37,10 @@ class DevicePolicy
      */
     public function view(User $user, Device $device): bool
     {
+        if ($user->can('global-read')) {
+            return true;
+        }
+
         if ($this->hasGlobalPermission($user, 'viewAll')) {
             return true;
         }
@@ -57,27 +61,39 @@ class DevicePolicy
 
     /**
      * Determine whether the user can update the device.
+     * Without a device, only the global permission is checked.
      */
-    public function update(User $user): bool
+    public function update(User $user, ?Device $device = null): bool
     {
-        return $this->hasGlobalPermission($user, 'update');
+        return $this->hasGlobalPermission($user, 'update')
+            && ($device === null || $this->view($user, $device));
     }
 
     /**
      * Determine whether the user can delete the device.
+     * Without a device, only the global permission is checked.
      */
-    public function delete(User $user): bool
+    public function delete(User $user, ?Device $device = null): bool
     {
-        return $this->hasGlobalPermission($user, 'delete');
+        return $this->hasGlobalPermission($user, 'delete')
+            && ($device === null || $this->view($user, $device));
     }
 
     /**
-     * Determine whether the user can view the stored configuration of the device
-     * from Oxidized or Rancid
+     * Determine whether the user can view configuration backups for the device.
      */
-    public function showConfig(User $user, Device $device): bool
+    public function configBackupView(User $user, Device $device): bool
     {
-        return $this->hasGlobalPermission($user, 'showConfig')
+        return $user->checkPermissionTo('config-backup.view') // avoid can to skip Gate::before check
+            && $this->view($user, $device);
+    }
+
+    /**
+     * Determine whether the user can trigger a configuration backup for the device.
+     */
+    public function configBackupRefresh(User $user, Device $device): bool
+    {
+        return $user->can('config-backup.refresh')
             && $this->view($user, $device);
     }
 

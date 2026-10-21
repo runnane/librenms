@@ -29,8 +29,9 @@ use App\ApiClients\Oxidized;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
 use LibreNMS\Interfaces\ConfigBackupProvider;
+use LibreNMS\Interfaces\RefreshableConfigBackupProvider;
 
-class OxidizedProvider implements ConfigBackupProvider
+class OxidizedProvider implements ConfigBackupProvider, RefreshableConfigBackupProvider
 {
     /** Backup id used for the single current config when versioning is disabled. */
     private const CONFIG_ID = 'current';
@@ -105,20 +106,22 @@ class OxidizedProvider implements ConfigBackupProvider
             return null;
         }
 
-        $versions = $this->versions($device, $node);
-        if ($versions === null) {
+        $content = $this->fetchContent($node, self::CONFIG_ID);
+        if ($content === null) {
+            $this->lastError = $this->api->lastError() ?? self::ERROR_NO_BACKUPS;
+
             return null;
         }
 
-        $backups = $this->mapVersions($versions);
-        if ($backups === []) {
-            return null;
-        }
+        $mtime = $node['mtime'] ?? null;
 
-        $latest = $backups[0];
-        $latest['content'] = $this->fetchContent($node, $latest['id']);
-
-        return $latest;
+        return [
+            'id' => self::CONFIG_ID,
+            'date' => is_string($mtime) ? (strtotime($mtime) ?: null) : null,
+            'until' => null,
+            'type' => 'TEXT',
+            'content' => $content,
+        ];
     }
 
     public function content(Device $device, string $backupId, int $pageHint = 0): ?string
@@ -176,6 +179,14 @@ class OxidizedProvider implements ConfigBackupProvider
     public function lastError(): ?string
     {
         return $this->lastError;
+    }
+
+    public function refresh(Device $device, string $requestedBy): bool
+    {
+        $node = $this->resolveNode($device);
+        $hostname = is_array($node) ? ($node['name'] ?? $device->hostname) : $device->hostname;
+
+        return $this->api->updateNode($hostname, 'LibreNMS GUI refresh', $requestedBy);
     }
 
     /**
